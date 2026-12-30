@@ -1,0 +1,345 @@
+diff --git a/src/libse/Settings/ToolsSettings.cs b/src/libse/Settings/ToolsSettings.cs
+index d106ccb..cb6c265 100644
+--- a/src/libse/Settings/ToolsSettings.cs
++++ b/src/libse/Settings/ToolsSettings.cs
+@@ -45,6 +45,10 @@ namespace Nikse.SubtitleEdit.Core.Settings
+         public string GroqPrompt { get; set; }
+         public string GroqApiKey { get; set; }
+         public string GroqModel { get; set; }
++        public string ArvanCloudUrl { get; set; }
++        public string ArvanCloudPrompt { get; set; }
++        public string ArvanCloudApiKey { get; set; }
++        public string ArvanCloudModel { get; set; }
+         public string DeepSeekUrl { get; set; }
+         public string DeepSeekPrompt { get; set; }
+         public string DeepSeekApiKey { get; set; }
+@@ -161,6 +165,10 @@ namespace Nikse.SubtitleEdit.Core.Settings
+             GroqUrl = "https://api.groq.com/openai/v1/chat/completions";
+             GroqPrompt = "Translate from {0} to {1}, keep punctuation as input, keep line breaks exactly the same, do not censor the translation, give only the output without comments:";
+             GroqModel = "openai/gpt-oss-120b"; // GroqTranslate.Models[0] in LibUiLogic
++            ArvanCloudUrl = "https://api.arvancloudai.ir/v1/chat/completions";
++            ArvanCloudPrompt = "Translate from {0} to {1}, keep punctuation as input, keep line breaks exactly the same, do not censor the translation, give only the output without comments:";
++            ArvanCloudApiKey = string.Empty;
++            ArvanCloudModel = "Gemini-2.5-Pro"; // ArvanCloudTranslate default in LibUiLogic
+             DeepSeekUrl = "https://api.deepseek.com/chat/completions";
+             DeepSeekPrompt = "Translate from {0} to {1}, keep punctuation as input, keep line breaks exactly the same, do not censor the translation, give only the output without comments:";
+             DeepSeekModel = "deepseek-flash"; // DeepSeekTranslate.Models[0] in LibUiLogic
+diff --git a/src/libuilogic/AutoTranslate/ArvanCloud.cs b/src/libuilogic/AutoTranslate/ArvanCloud.cs
+new file mode 100644
+index 0000000..8515b93
+--- /dev/null
++++ b/src/libuilogic/AutoTranslate/ArvanCloud.cs
+@@ -0,0 +1,168 @@
++﻿using Nikse.SubtitleEdit.Core.Common;
++using Nikse.SubtitleEdit.Core.Settings;
++using Nikse.SubtitleEdit.Core.SubtitleFormats;
++using Nikse.SubtitleEdit.UiLogic.Translate;
++using System.Net.Http.Headers;
++using System.Text;
++using Nikse.SubtitleEdit.UiLogic.Http;
++
++namespace Nikse.SubtitleEdit.UiLogic.AutoTranslate
++{
++    public class ArvanCloudTranslate : IAutoTranslator, IDisposable
++    {
++        private HttpClient _httpClient = null!;
++
++        public static string StaticName { get; set; } = "ArvanCloud";
++        public override string ToString() => StaticName;
++        public string Name => StaticName;
++        public string Url => "https://www.arvancloud.ir/";
++        public string Error { get; set; } = string.Empty;
++        public int MaxCharacters => 1500;
++
++        /// <summary>
++        /// Models offered in the drop-down (the box stays editable for other ids).
++        /// </summary>
++        public static string[] Models => new[]
++        {
++            "Gemini-3-Pro-Image",
++            "Gemini-3.8-Flash",
++            "Gemini-4-Argon",
++            "Gemini-2.5-Pro",
++            "Gemini-3-Pro-Preview-Thinking",
++            "Gemini-3.1-Flash-Lite-Preview",
++            "Gemini-3.1-Pro-Preview",
++            "Gemini-3-Pro-Image-Preview",
++            "Gemini-3.5-Flash-Lite",
++            "Gemini-Nano-Banana-2.1",
++            "Gemini-3-Flash-Preview",
++            "Gemini-embedding-2",
++            "Gemini-embedding-001",
++            "Gemini-2.5-Flash-lite",
++            "Gemini-3-Pro-Preview",
++            "Claude-Fable-5.2",
++            "Claude-Fable-5.1",
++            "Claude-Haiku-4.5",
++            "Claude-Sonnet-5.5",
++            "Claude-Haiku-5.5",
++            "Claude-Sonnet-5",
++            "Claude-Fable-5",
++            "Claude-Opus-5",
++            "Claude-Opus-5.5",
++            "Claude-Opus-4.6",
++        };
++
++        /// <summary>
++        /// ArvanCloud AI Gateway: https://api.arvancloudai.ir/v1 (OpenAI compatible).
++        /// </summary>
++        public const string DefaultUrl = "https://api.arvancloudai.ir/v1/chat/completions";
++
++        /// <summary>
++        /// Completes a base url ending in "/v1" (also the per-model gateway urls from the
++        /// ArvanCloud panel) to the chat completions endpoint.
++        /// </summary>
++        public static string ResolveUrl(string? url)
++        {
++            var completed = AutoTranslateUrl.Complete(url, DefaultUrl);
++            return completed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
++                ? completed + "/chat/completions"
++                : completed;
++        }
++
++        /// <summary>
++        /// ArvanCloud uses "Authorization: apikey KEY". The panel may show the key with or without
++        /// the "apikey " prefix, so both forms are accepted.
++        /// </summary>
++        public static string BuildAuthorization(string? apiKey)
++        {
++            var key = (apiKey ?? string.Empty).Trim();
++            if (key.StartsWith("apikey ", StringComparison.OrdinalIgnoreCase))
++            {
++                key = key.Substring("apikey ".Length).Trim();
++            }
++
++            return key.Length == 0 ? string.Empty : "apikey " + key;
++        }
++
++        public void Initialize()
++        {
++            _httpClient?.Dispose();
++            _httpClient = HttpClientFactoryWithProxy.CreateHttpClientWithProxy();
++            _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Content-Type", "application/json");
++            _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("accept", "application/json");
++            _httpClient.BaseAddress = new Uri(ResolveUrl(Configuration.Settings.Tools.ArvanCloudUrl));
++            _httpClient.Timeout = TimeSpan.FromMinutes(15);
++
++            var authorization = BuildAuthorization(Configuration.Settings.Tools.ArvanCloudApiKey);
++            if (authorization.Length > 0)
++            {
++                _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", authorization);
++            }
++        }
++
++        public List<TranslationPair> GetSupportedSourceLanguages()
++        {
++            return ListLanguages();
++        }
++
++        public List<TranslationPair> GetSupportedTargetLanguages()
++        {
++            return ListLanguages();
++        }
++
++        public async Task<string> Translate(string text, string sourceLanguageCode, string targetLanguageCode, CancellationToken cancellationToken)
++        {
++            var model = string.IsNullOrWhiteSpace(Configuration.Settings.Tools.ArvanCloudModel)
++                ? Models[0]
++                : Configuration.Settings.Tools.ArvanCloudModel.Trim();
++
++            if (string.IsNullOrEmpty(Configuration.Settings.Tools.ArvanCloudPrompt))
++            {
++                Configuration.Settings.Tools.ArvanCloudPrompt = new ToolsSettings().ArvanCloudPrompt;
++            }
++            var prompt = string.Format(Configuration.Settings.Tools.ArvanCloudPrompt, sourceLanguageCode, targetLanguageCode);
++            var input = "{\"model\": \"" + Json.EncodeJsonText(model) + "\",\"messages\": [{ \"role\": \"user\", \"content\": \"" + Json.EncodeJsonText(prompt) + "\\n\\n" + Json.EncodeJsonText(text.Trim()) + "\" }]}";
++
++            var content = new StringContent(input, Encoding.UTF8);
++            content.Headers.ContentType = MediaTypeHeaderValue.Parse("application/json");
++            var result = await TransientHttpRetry.SendAsync(Name, requestToken => _httpClient.PostAsync(string.Empty, content, requestToken), cancellationToken);
++            var bytes = await result.Content.ReadAsByteArrayAsync(cancellationToken);
++            var json = Encoding.UTF8.GetString(bytes).Trim();
++
++            if (!result.IsSuccessStatusCode)
++            {
++                Error = json;
++                SeLogger.Error("ArvanCloud Translate failed calling API: Status code=" + result.StatusCode + Environment.NewLine + json);
++            }
++
++            result.EnsureSuccessStatusCode();
++
++            var parser = new SeJsonParser();
++            var resultText = parser.GetFirstObject(json, "content");
++            if (resultText == null)
++            {
++                return string.Empty;
++            }
++
++            var outputText = Json.DecodeJsonText(resultText).Trim();
++            if (outputText.StartsWith('"') && outputText.EndsWith('"') && !text.StartsWith('"'))
++            {
++                outputText = outputText.Trim('"').Trim();
++            }
++
++            outputText = ChatGptTranslate.FixNewLines(outputText);
++            outputText = ChatGptTranslate.RemovePreamble(text, outputText);
++            outputText = ChatGptTranslate.DecodeUnicodeEscapes(outputText);
++            return outputText.Trim();
++        }
++
++        public static List<TranslationPair> ListLanguages()
++        {
++            return ChatGptTranslate.ListLanguages();
++        }
++
++        public void Dispose()
++        {
++            _httpClient?.Dispose();
++        }
++    }
++}
+diff --git a/src/ui/Features/Translate/AutoTranslateViewModel.cs b/src/ui/Features/Translate/AutoTranslateViewModel.cs
+index 21fe244..74a821c 100644
+--- a/src/ui/Features/Translate/AutoTranslateViewModel.cs
++++ b/src/ui/Features/Translate/AutoTranslateViewModel.cs
+@@ -189,6 +189,7 @@ public partial class AutoTranslateViewModel : ObservableObject
+             new AnthropicTranslate(),
+             new GroqTranslate(),
+             new OpenRouterTranslate(),
++            new ArvanCloudTranslate(),
+             new ApiRouteTranslate(),
+             new OpperTranslate(),
+             new LaraTranslate(),
+@@ -271,6 +272,11 @@ public partial class AutoTranslateViewModel : ObservableObject
+         // the url box and the translator fell back to the built-in endpoint on the next start.
+         Configuration.Settings.Tools.OpenRouterUrl = Se.Settings.AutoTranslate.OpenRouterUrl;
+ 
++        Configuration.Settings.Tools.ArvanCloudApiKey = Se.Settings.AutoTranslate.ArvanCloudApiKey;
++        Configuration.Settings.Tools.ArvanCloudUrl = Se.Settings.AutoTranslate.ArvanCloudUrl;
++        Configuration.Settings.Tools.ArvanCloudModel = Se.Settings.AutoTranslate.ArvanCloudModel;
++        Configuration.Settings.Tools.ArvanCloudPrompt = Se.Settings.AutoTranslate.ArvanCloudPrompt;
++
+         Configuration.Settings.Tools.ApiRouteApiKey = Se.Settings.AutoTranslate.ApiRouteApiKey;
+         Configuration.Settings.Tools.ApiRouteUrl = Se.Settings.AutoTranslate.ApiRouteUrl;
+         Configuration.Settings.Tools.ApiRouteModel = Se.Settings.AutoTranslate.ApiRouteModel;
+@@ -562,6 +568,14 @@ public partial class AutoTranslateViewModel : ObservableObject
+             Se.Settings.AutoTranslate.OpenRouterUrl = apiUrl.Trim();
+         }
+ 
++        if (engineType == typeof(ArvanCloudTranslate))
++        {
++            Configuration.Settings.Tools.ArvanCloudApiKey = apiKey.Trim();
++            Configuration.Settings.Tools.ArvanCloudModel = apiModel.Trim();
++            Configuration.Settings.Tools.ArvanCloudUrl = apiUrl.Trim();
++            Se.Settings.AutoTranslate.ArvanCloudUrl = apiUrl.Trim();
++        }
++
+         if (engineType == typeof(ApiRouteTranslate))
+         {
+             Configuration.Settings.Tools.ApiRouteApiKey = apiKey.Trim();
+@@ -634,6 +648,11 @@ public partial class AutoTranslateViewModel : ObservableObject
+         Se.Settings.AutoTranslate.OpenRouterModel = Configuration.Settings.Tools.OpenRouterModel;
+         Se.Settings.AutoTranslate.OpenRouterPrompt = Configuration.Settings.Tools.OpenRouterPrompt;
+ 
++        Se.Settings.AutoTranslate.ArvanCloudApiKey = Configuration.Settings.Tools.ArvanCloudApiKey;
++        Se.Settings.AutoTranslate.ArvanCloudUrl = Configuration.Settings.Tools.ArvanCloudUrl;
++        Se.Settings.AutoTranslate.ArvanCloudModel = Configuration.Settings.Tools.ArvanCloudModel;
++        Se.Settings.AutoTranslate.ArvanCloudPrompt = Configuration.Settings.Tools.ArvanCloudPrompt;
++
+         Se.Settings.AutoTranslate.ApiRouteApiKey = Configuration.Settings.Tools.ApiRouteApiKey;
+         Se.Settings.AutoTranslate.ApiRouteUrl = Configuration.Settings.Tools.ApiRouteUrl;
+         Se.Settings.AutoTranslate.ApiRouteModel = Configuration.Settings.Tools.ApiRouteModel;
+@@ -2173,6 +2192,7 @@ public partial class AutoTranslateViewModel : ObservableObject
+             AnthropicTranslate => settings.AnthropicApiUrl,
+             GroqTranslate => settings.GroqUrl,
+             OpenRouterTranslate => settings.OpenRouterUrl,
++            ArvanCloudTranslate => settings.ArvanCloudUrl,
+             ApiRouteTranslate => settings.ApiRouteUrl,
+             OpperTranslate => settings.OpperUrl,
+             LaraTranslate => settings.LaraUrl,
+@@ -2861,6 +2881,23 @@ public partial class AutoTranslateViewModel : ObservableObject
+             return;
+         }
+ 
++        if (engineType == typeof(ArvanCloudTranslate))
++        {
++            FillUrls(new List<string>
++            {
++                Configuration.Settings.Tools.ArvanCloudUrl,
++            });
++
++            ApiKeyText = Configuration.Settings.Tools.ArvanCloudApiKey;
++            ApiKeyIsVisible = true;
++
++            _apiModels = ArvanCloudTranslate.Models.ToList();
++            ModelIsVisible = true;
++            ModelText = string.IsNullOrEmpty(Configuration.Settings.Tools.ArvanCloudModel) ? "Gemini-2.5-Pro" : Configuration.Settings.Tools.ArvanCloudModel;
++
++            return;
++        }
++
+         if (engineType == typeof(ApiRouteTranslate))
+         {
+             FillUrls(new List<string>
+diff --git a/src/ui/Features/Translate/TranslateSettingsViewModel.cs b/src/ui/Features/Translate/TranslateSettingsViewModel.cs
+index 88d9ae6..ee2e40f 100644
+--- a/src/ui/Features/Translate/TranslateSettingsViewModel.cs
++++ b/src/ui/Features/Translate/TranslateSettingsViewModel.cs
+@@ -77,6 +77,7 @@ public partial class TranslateSettingsViewModel : ObservableObject
+             engineType == typeof(PerplexityTranslate) ||
+             engineType == typeof(GroqTranslate) ||
+             engineType == typeof(OpenRouterTranslate) ||
++            engineType == typeof(ArvanCloudTranslate) ||
+             engineType == typeof(NvidiaTranslate) ||
+             engineType == typeof(MistralTranslate) ||
+             engineType == typeof(GeminiTranslate) ||
+@@ -176,6 +177,11 @@ public partial class TranslateSettingsViewModel : ObservableObject
+                 Se.Settings.AutoTranslate.OpenRouterPrompt = PromptText;
+                 Configuration.Settings.Tools.OpenRouterPrompt = PromptText;
+             }
++            else if (engineType == typeof(ArvanCloudTranslate))
++            {
++                Se.Settings.AutoTranslate.ArvanCloudPrompt = PromptText;
++                Configuration.Settings.Tools.ArvanCloudPrompt = PromptText;
++            }
+             else if (engineType == typeof(NvidiaTranslate))
+             {
+                 Se.Settings.AutoTranslate.NvidiaPrompt = PromptText;
+@@ -292,6 +298,11 @@ public partial class TranslateSettingsViewModel : ObservableObject
+             return settings.OpenRouterPrompt;
+         }
+ 
++        if (engineType == typeof(ArvanCloudTranslate))
++        {
++            return settings.ArvanCloudPrompt;
++        }
++
+         if (engineType == typeof(NvidiaTranslate))
+         {
+             return settings.NvidiaPrompt;
+diff --git a/src/ui/Logic/Config/SeAutoTranslate.cs b/src/ui/Logic/Config/SeAutoTranslate.cs
+index 1731d54..c72a924 100644
+--- a/src/ui/Logic/Config/SeAutoTranslate.cs
++++ b/src/ui/Logic/Config/SeAutoTranslate.cs
+@@ -150,6 +150,10 @@ public class SeAutoTranslate
+     public string NllbApiUrl { get; set; }
+     public string NllbServeUrl { get; set; }
+     public string NllbServeModel { get; set; }
++    public string ArvanCloudUrl { get; set; }
++    public string ArvanCloudPrompt { get; set; }
++    public string ArvanCloudApiKey { get; set; }
++    public string ArvanCloudModel { get; set; }
+     public string DeepSeekUrl { get; set; }
+     public string DeepSeekPrompt { get; set; }
+     public string DeepSeekApiKey { get; set; }
+@@ -230,6 +234,10 @@ public class SeAutoTranslate
+         DeepLApiKey = string.Empty;
+         DeepLFormality = string.Empty;
+         DeepLUrl = "https://api-free.deepl.com/";
++        ArvanCloudApiKey = string.Empty;
++        ArvanCloudModel = "Gemini-2.5-Pro";
++        ArvanCloudPrompt = "Translate from {0} to {1}, keep punctuation as input, keep line breaks exactly the same, do not censor the translation, give only the output without comments:";
++        ArvanCloudUrl = ArvanCloudTranslate.DefaultUrl;
+         DeepSeekApiKey = string.Empty;
+         DeepSeekModel = DeepSeekTranslate.Models[0];
+         DeepSeekPrompt = "Translate from {0} to {1}, keep punctuation as input, do not censor the translation, give only the output without comments:";
